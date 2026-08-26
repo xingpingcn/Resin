@@ -196,7 +196,7 @@ func TestForwardProxy_AuthFailed(t *testing.T) {
 	fp := &ForwardProxy{token: "correct-token", events: NoOpEventEmitter{}}
 	req := httptest.NewRequest("GET", "http://example.com/", nil)
 	req.Header.Set("Proxy-Authorization", basicAuth("plat.acct", "wrong-token"))
-	req.Header.Set("X-Resin-Platform", "header-platform")
+	req.Header.Set("X-Resin-Account", "header-account")
 	w := httptest.NewRecorder()
 	fp.ServeHTTP(w, req)
 
@@ -208,21 +208,29 @@ func TestForwardProxy_AuthFailed(t *testing.T) {
 	}
 }
 
-func TestResolveForwardProxyPlatform_HeaderSuppliesMissingAuthenticatedPlatform(t *testing.T) {
+func TestResolveForwardProxyAccount_HeaderSuppliesMissingAuthenticatedAccount(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
-	req.Header.Set("X-Resin-Platform", "header-platform")
+	req.Header.Set("X-Resin-Account", "header-account")
 
-	if got := resolveForwardProxyPlatform(req, ""); got != "header-platform" {
-		t.Fatalf("platform: got %q, want %q", got, "header-platform")
+	if got := resolveForwardProxyAccount(req, ""); got != "header-account" {
+		t.Fatalf("account: got %q, want %q", got, "header-account")
 	}
 }
 
-func TestResolveForwardProxyPlatform_AuthenticatedPlatformWinsOverHeader(t *testing.T) {
+func TestResolveForwardProxyAccount_AuthenticatedAccountWinsOverHeader(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
-	req.Header.Set("X-Resin-Platform", "header-platform")
+	req.Header.Set("X-Resin-Account", "header-account")
 
-	if got := resolveForwardProxyPlatform(req, "auth-platform"); got != "auth-platform" {
-		t.Fatalf("platform: got %q, want %q", got, "auth-platform")
+	if got := resolveForwardProxyAccount(req, "auth-account"); got != "auth-account" {
+		t.Fatalf("account: got %q, want %q", got, "auth-account")
+	}
+}
+
+func TestResolveForwardProxyAccount_AbsentHeaderPreservesAuthenticatedAccount(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
+
+	if got := resolveForwardProxyAccount(req, "auth-account"); got != "auth-account" {
+		t.Fatalf("account: got %q, want %q", got, "auth-account")
 	}
 }
 
@@ -454,7 +462,7 @@ func TestPrepareForwardOutboundRequest_NormalizesClientCloseAndHeaders(t *testin
 	req.RequestURI = "http://example.com/path?q=1"
 	req.Close = true
 	req.Header.Set("Proxy-Authorization", "Basic xxx")
-	req.Header.Set("X-Resin-Platform", "header-platform")
+	req.Header.Set("X-Resin-Account", "header-account")
 	req.Header.Set("Connection", "close, X-Custom-Header")
 	req.Header.Set("X-Custom-Header", "value")
 	req.Header.Set("X-Normal-Header", "keep")
@@ -473,8 +481,8 @@ func TestPrepareForwardOutboundRequest_NormalizesClientCloseAndHeaders(t *testin
 	if out.Header.Get("Proxy-Authorization") != "" {
 		t.Fatal("Proxy-Authorization should be stripped")
 	}
-	if out.Header.Get("X-Resin-Platform") != "" {
-		t.Fatal("X-Resin-Platform should be stripped")
+	if out.Header.Get("X-Resin-Account") != "" {
+		t.Fatal("X-Resin-Account should be stripped")
 	}
 	if out.Header.Get("X-Custom-Header") != "" {
 		t.Fatal("connection-listed header should be stripped")
@@ -493,8 +501,8 @@ func TestPrepareForwardOutboundRequest_NormalizesClientCloseAndHeaders(t *testin
 	if req.Header.Get("Proxy-Authorization") == "" {
 		t.Fatal("original Proxy-Authorization should remain unchanged")
 	}
-	if req.Header.Get("X-Resin-Platform") == "" {
-		t.Fatal("original X-Resin-Platform should remain unchanged")
+	if req.Header.Get("X-Resin-Account") == "" {
+		t.Fatal("original X-Resin-Account should remain unchanged")
 	}
 	if req.Header.Get("X-Custom-Header") == "" {
 		t.Fatal("original custom header should remain unchanged")

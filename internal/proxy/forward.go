@@ -126,19 +126,19 @@ func (p *ForwardProxy) authenticateV1(r *http.Request) (string, string, *ProxyEr
 	return platName, account, nil
 }
 
-// resolveForwardProxyPlatform applies the optional HTTP forward-proxy
-// platform header after proxy authentication has succeeded. An explicit
-// Platform in Proxy-Authorization wins; the header only fills a missing one.
-func resolveForwardProxyPlatform(r *http.Request, authenticatedPlatform string) string {
-	if authenticatedPlatform != "" {
-		return authenticatedPlatform
+// resolveForwardProxyAccount applies the optional HTTP forward-proxy account
+// header after proxy authentication has succeeded. An explicit Account in
+// Proxy-Authorization wins; the header only fills an absent Account.
+func resolveForwardProxyAccount(r *http.Request, authenticatedAccount string) string {
+	if authenticatedAccount != "" {
+		return authenticatedAccount
 	}
 	if r != nil {
-		if platform := r.Header.Get("X-Resin-Platform"); platform != "" {
-			return platform
+		if account := r.Header.Get("X-Resin-Account"); account != "" {
+			return account
 		}
 	}
-	return authenticatedPlatform
+	return authenticatedAccount
 }
 
 func requireProxyAuthInfo(r *http.Request) bool {
@@ -227,7 +227,7 @@ func prepareForwardOutboundRequest(in *http.Request) *http.Request {
 	req.Close = false
 	stripHopByHopHeaders(req.Header)
 	// This header controls Resin routing and must not be exposed to the target.
-	req.Header.Del("X-Resin-Platform")
+	req.Header.Del("X-Resin-Account")
 	return req
 }
 
@@ -237,7 +237,7 @@ func (p *ForwardProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		writeProxyError(w, authErr)
 		return
 	}
-	platName = resolveForwardProxyPlatform(r, platName)
+	account = resolveForwardProxyAccount(r, account)
 
 	lifecycle := newRequestLifecycle(p.events, r, ProxyTypeForward, false)
 	lifecycle.setTarget(r.Host, r.URL.String())
@@ -336,7 +336,7 @@ func (p *ForwardProxy) handleCONNECT(w http.ResponseWriter, r *http.Request) {
 		writeProxyError(w, authErr)
 		return
 	}
-	platName = resolveForwardProxyPlatform(r, platName)
+	account = resolveForwardProxyAccount(r, account)
 
 	lifecycle := newRequestLifecycle(p.events, r, ProxyTypeForward, true)
 	lifecycle.setTarget(target, "")
