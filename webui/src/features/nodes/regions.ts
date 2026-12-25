@@ -11,12 +11,12 @@ export interface RegionOption {
     name: string;
 }
 
-function getCountryLocale(): "zh" | "en" {
-    return isEnglishLocale(getCurrentLocale()) ? "en" : "zh";
+function getCountryLocale(locale = getCurrentLocale()): "zh" | "en" {
+    return isEnglishLocale(locale) ? "en" : "zh";
 }
 
-export const getAllRegions = (): RegionOption[] => {
-    const names = countries.getNames(getCountryLocale(), { select: "official" });
+export const getAllRegions = (locale = getCurrentLocale()): RegionOption[] => {
+    const names = countries.getNames(getCountryLocale(locale), { select: "official" });
     return Object.entries(names).map(([code, name]) => ({
         code,
         name: `${code} (${name})`,

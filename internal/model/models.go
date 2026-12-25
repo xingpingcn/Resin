@@ -5,9 +5,12 @@ import "encoding/json"
 
 // Platform represents a routing platform.
 type Platform struct {
-	ID                               string `json:"id"`
-	Name                             string `json:"name"`
-	StickyTTLNs                      int64  `json:"sticky_ttl_ns"`
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	StickyTTLNs int64  `json:"sticky_ttl_ns"`
+	// SubscriptionIDs limits this platform to an explicit set of subscription
+	// sources. An empty list preserves the legacy all-default-routable behavior.
+	SubscriptionIDs                  []string `json:"subscription_ids"`
 	RegexFilters                     []string
 	RegionFilters                    []string
 	ReverseProxyMissAction           string `json:"reverse_proxy_miss_action"`

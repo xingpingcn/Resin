@@ -23,7 +23,7 @@ var randomRouteRNGPool = sync.Pool{
 // randomRoute samples distinct egress IPs, not lines. A backup increases
 // redundancy without increasing the IP's probability of entering P2C.
 func randomRoute(
-	plat *platform.Platform,
+	plat platform.RouteScope,
 	stats *IPLoadStats,
 	pool PoolAccessor,
 	targetDomain string,
@@ -57,7 +57,7 @@ func randomRoute(
 	}
 
 	lat1, lat2 := compareLatencies(h1, h2, pool, targetDomain, authorities, p2cWindow)
-	if calculateScore(stats.Get(ip1), lat1, plat) < calculateScore(stats.Get(ip2), lat2, plat) {
+	if calculateScore(stats.Get(ip1), lat1, plat.Platform) < calculateScore(stats.Get(ip2), lat2, plat.Platform) {
 		return h1, nil
 	}
 	return h2, nil

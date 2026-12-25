@@ -47,6 +47,7 @@ import {
 } from "./formModel";
 import { PlatformAccessPanel } from "./PlatformAccessPanel";
 import { PlatformMonitorPanel } from "./PlatformMonitorPanel";
+import { PlatformSubscriptionPicker } from "./PlatformSubscriptionPicker";
 import type { PlatformLease } from "./types";
 
 type PlatformDetailTab = "monitor" | "access" | "config" | "ops";
@@ -638,6 +639,8 @@ export function PlatformDetailPage() {
                     </div>
                   </div>
 
+                  <PlatformSubscriptionPicker control={editForm.control} />
+
                   <div className="field-group">
                     <label className="field-label" htmlFor="detail-edit-regex">
                       {t("节点名正则过滤规则")}
@@ -656,7 +659,7 @@ export function PlatformDetailPage() {
 
                   <div className="field-group">
                     <label className="field-label" htmlFor="detail-edit-region">
-                      {t("地区过滤规则")}
+                      {t("地区过滤规则（可选）")}
                     </label>
                     <Textarea
                       id="detail-edit-region"
@@ -664,9 +667,10 @@ export function PlatformDetailPage() {
                       placeholder={t("每行一条，如 hk / us / !hk")}
                       {...editForm.register("region_filters_text")}
                     />
-                    <p className="muted" style={{ marginTop: 4, fontSize: 12 }}>
+                    <div className="muted" style={{ marginTop: 4, fontSize: 12 }}>
+                      <div>{t("默认支持按出口 GeoIP 筛选。只需创建分组 a，调用时用 a-us 选择美国出口，不必逐组填写地区规则。")}</div>
                       {t("支持反选：以 ! 开头可排除地区（如 !hk）。可与正选混用，最终结果为“先正选再排除”。")}
-                    </p>
+                    </div>
                   </div>
 
                   <div className="platform-config-actions">

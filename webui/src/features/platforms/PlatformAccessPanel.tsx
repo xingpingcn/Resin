@@ -3,7 +3,9 @@ import { Check, Copy, Info } from "lucide-react";
 import { useMemo, useState } from "react";
 import { Button } from "../../components/ui/Button";
 import { Input } from "../../components/ui/Input";
+import { Select } from "../../components/ui/Select";
 import { useI18n } from "../../i18n";
+import { getAllRegions } from "../nodes/regions";
 import { getEnvConfig } from "../systemConfig/api";
 
 const PROXY_TOKEN_STORAGE_KEY = "resin_proxy_token";
@@ -174,7 +176,9 @@ type PlatformAccessPanelProps = {
 };
 
 export function PlatformAccessPanel({ platformName }: PlatformAccessPanelProps) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
+  const [region, setRegion] = useState("");
+  const regions = useMemo(() => getAllRegions(locale), [locale]);
   const [account, setAccount] = useState("");
   const [token, setToken] = useState(loadStoredProxyToken);
   const [target, setTarget] = useState("https://api.ipify.org");
@@ -197,7 +201,8 @@ export function PlatformAccessPanel({ platformName }: PlatformAccessPanelProps) 
   };
 
   const urls = useMemo(() => {
-    const platform = platformName.trim() || "Default";
+    const group = platformName.trim() || "Default";
+    const platform = region ? `${group}-${region}` : group;
     const acc = account.trim();
     const tokenRaw = proxyTokenSet ? token.trim() : "";
     const sep = ".";
@@ -234,7 +239,7 @@ export function PlatformAccessPanel({ platformName }: PlatformAccessPanelProps) 
     const curlReverse = reverseUrl ? `curl ${shellQuote(reverseUrl)}` : "";
 
     return { httpForward, socksForward, reverseUrl, curlForward, curlReverse };
-  }, [platformName, account, token, proxyTokenSet, host, scheme, target]);
+  }, [platformName, region, account, token, proxyTokenSet, host, scheme, target]);
 
   const copyLabel = t("复制");
   const copiedLabel = t("已复制");
@@ -250,12 +255,31 @@ export function PlatformAccessPanel({ platformName }: PlatformAccessPanelProps) 
 
       <div className="platform-access-inputs">
         <div className="field-group">
+          <label className="field-label" htmlFor="access-region">
+            {t("出口地区（可选）")}
+          </label>
+          <Select
+            id="access-region"
+            value={region}
+            onChange={(event) => setRegion(event.target.value)}
+          >
+            <option value="">{t("所有允许的地区")}</option>
+            {regions.map(({ code, name }) => (
+              <option key={code} value={code.toLowerCase()}>{name}</option>
+            ))}
+          </Select>
+          <p className="muted" style={{ marginTop: 4, fontSize: 12 }}>
+            {t("选择地区后，接入地址会自动加上地区后缀。无匹配出口时不会改用其他地区。")}
+          </p>
+        </div>
+
+        <div className="field-group">
           <label className="field-label" htmlFor="access-account">
             {t("业务账号（可选）")}
           </label>
           <Input
             id="access-account"
-            placeholder={t("例如 user_tom，留空则只按平台路由")}
+            placeholder={t("例如 user_tom，留空则不指定账号")}
             value={account}
             onChange={(event) => setAccount(event.target.value)}
           />

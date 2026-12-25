@@ -378,3 +378,34 @@ func TestInheritLeaseByPlatformName_InvalidArguments(t *testing.T) {
 		})
 	}
 }
+
+func TestRegionalLeaseInheritanceAndManagement(t *testing.T) {
+	cp, plat := newLeaseInheritanceTestService()
+	seedLease(t, cp, model.Lease{
+		PlatformID: plat.ID, Account: routing.LeaseAccount("us", "parent"),
+		NodeHash: node.HashFromRawOptions([]byte("regional")).Hex(),
+		EgressIP: "192.0.2.70", ExpiryNs: time.Now().Add(time.Hour).UnixNano(),
+	})
+	for _, selector := range []string{plat.Name, plat.Name + "-jp"} {
+		if err := cp.InheritLeaseByPlatformName(selector, "parent", "child"); err == nil {
+			t.Fatalf("unexpected cross-region inheritance under %s", selector)
+		} else {
+			assertServiceErrorCode(t, err, "NOT_FOUND")
+		}
+	}
+	if err := cp.InheritLeaseByPlatformName(plat.Name+"-US", "parent", "child"); err != nil {
+		t.Fatal(err)
+	}
+	childKey := routing.LeaseAccount("us", "child")
+	child, err := cp.GetLease(plat.ID, childKey)
+	if err != nil || child.EgressIP != "192.0.2.70" {
+		t.Fatalf("regional child: %+v, err=%v", child, err)
+	}
+	if err := cp.DeleteLease(plat.ID, childKey); err != nil {
+		t.Fatal(err)
+	}
+	left, err := cp.ListLeases(plat.ID)
+	if err != nil || len(left) != 1 || left[0].Account != routing.LeaseAccount("us", "parent") {
+		t.Fatalf("remaining leases: %+v, err=%v", left, err)
+	}
+}

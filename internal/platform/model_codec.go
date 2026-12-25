@@ -7,6 +7,7 @@ import (
 
 	"github.com/Resinat/Resin/internal/model"
 	"github.com/Resinat/Resin/internal/node"
+	"github.com/google/uuid"
 )
 
 func isLowerAlpha2(s string) bool {
@@ -14,6 +15,26 @@ func isLowerAlpha2(s string) bool {
 		return false
 	}
 	return s[0] >= 'a' && s[0] <= 'z' && s[1] >= 'a' && s[1] <= 'z'
+}
+
+// NormalizeSubscriptionIDs uses the same canonical keys in preview, routing
+// and storage. A malformed selection must never become the all-sources scope.
+func NormalizeSubscriptionIDs(raw []string) ([]string, error) {
+	ids := make([]string, 0, len(raw))
+	seen := make(map[string]struct{}, len(raw))
+	for i, id := range raw {
+		parsed, err := uuid.Parse(strings.TrimSpace(id))
+		if err != nil {
+			return nil, fmt.Errorf("subscription_ids[%d]: invalid UUID", i)
+		}
+		canonical := parsed.String()
+		if _, ok := seen[canonical]; ok {
+			return nil, fmt.Errorf("subscription_ids[%d]: duplicate UUID %s", i, canonical)
+		}
+		seen[canonical] = struct{}{}
+		ids = append(ids, canonical)
+	}
+	return ids, nil
 }
 
 // ValidateRegionFilters validates region filters against lowercase ISO alpha-2 format.
@@ -130,7 +151,11 @@ func BuildFromModel(mp model.Platform) (*Platform, error) {
 		)
 	}
 
-	return NewConfiguredPlatform(
+	ids, err := NormalizeSubscriptionIDs(mp.SubscriptionIDs)
+	if err != nil {
+		return nil, fmt.Errorf("decode platform %s: %w", mp.ID, err)
+	}
+	plat := NewConfiguredPlatform(
 		mp.ID,
 		mp.Name,
 		regexFilters,
@@ -141,5 +166,7 @@ func BuildFromModel(mp model.Platform) (*Platform, error) {
 		fixedHeader,
 		mp.AllocationPolicy,
 		mp.PassiveCircuitBreakerDisabled,
-	), nil
+	)
+	plat.SetSubscriptionIDs(ids)
+	return plat, nil
 }

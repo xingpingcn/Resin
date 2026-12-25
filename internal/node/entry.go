@@ -141,39 +141,43 @@ func (e *NodeEntry) MatchRegexs(regexes []*regexp.Regexp, subLookup SubLookupFun
 // An enabled subscription must allow default routing, or a non-empty positive
 // rule must explicitly match. Empty and exclusion-only filters do not opt in.
 func (e *NodeEntry) MatchTagFilter(filter TagFilter, subLookup SubLookupFunc) bool {
+	return e.MatchTagFilterForSubscriptions(filter, nil, subLookup)
+}
+
+// MatchTagFilterForSubscriptions applies the same tag rules while restricting
+// candidates to the explicitly selected subscription IDs. Explicit selection
+// is an intentional opt-in and therefore bypasses default_routing_disabled.
+func (e *NodeEntry) MatchTagFilterForSubscriptions(filter TagFilter, selected map[string]struct{}, subLookup SubLookupFunc) bool {
 	if subLookup == nil {
-		return filter.Empty()
+		return len(selected) == 0 && filter.Empty()
 	}
 
-	e.mu.RLock()
-	subs := make([]string, len(e.subscriptionIDs))
-	copy(subs, e.subscriptionIDs)
-	e.mu.RUnlock()
-
-	if len(subs) == 0 {
-		return false
-	}
-
-	hasDefaultRoutingSubscription := false
+	subs := e.SubscriptionIDs()
+	hasPermittedSource := false
 	hasPositiveRules := len(filter.Any) > 0 || len(filter.Must) > 0
 	matchedPositive := false
 	matchedExplicitPositive := false
 
 	for _, subID := range subs {
+		if len(selected) > 0 {
+			if _, ok := selected[subID]; !ok {
+				continue
+			}
+		}
 		name, enabled, tags, defaultRoutingDisabled, ok := subLookup(subID, e.Hash)
 		if !ok || !enabled {
 			continue
 		}
-		if !defaultRoutingDisabled {
-			hasDefaultRoutingSubscription = true
+		if len(selected) > 0 || !defaultRoutingDisabled {
+			hasPermittedSource = true
 		}
 		for _, tag := range tags {
 			candidate := name + "/" + tag
 			if matchesAny(candidate, filter.MustNot) {
 				return false
 			}
-			if !matchedPositive || (!hasDefaultRoutingSubscription && !matchedExplicitPositive) {
-				matched, explicit := matchPositiveRules(candidate, filter, !hasDefaultRoutingSubscription)
+			if !matchedPositive || (!hasPermittedSource && !matchedExplicitPositive) {
+				matched, explicit := matchPositiveRules(candidate, filter, !hasPermittedSource)
 				matchedPositive = matchedPositive || matched
 				matchedExplicitPositive = matchedExplicitPositive || explicit
 			}
@@ -181,9 +185,9 @@ func (e *NodeEntry) MatchTagFilter(filter TagFilter, subLookup SubLookupFunc) bo
 	}
 
 	if !hasPositiveRules {
-		return hasDefaultRoutingSubscription
+		return hasPermittedSource
 	}
-	return matchedPositive && (hasDefaultRoutingSubscription || matchedExplicitPositive)
+	return matchedPositive && (hasPermittedSource || matchedExplicitPositive)
 }
 
 // HasEnabledSubscription reports whether the node currently has at least one

@@ -435,26 +435,15 @@ func (p *ReverseProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// resolveDefaultPlatform looks up the default platform for reverse-proxy
-// miss-action checks when PlatformName is empty.
-func (p *ReverseProxy) resolveDefaultPlatform() *platform.Platform {
-	if plat, ok := p.platLook.GetPlatform(platform.DefaultPlatformID); ok {
-		return plat
-	}
-	return nil
-}
-
 func (p *ReverseProxy) resolvePlatformForAccountBehavior(platformName string) *platform.Platform {
 	if p == nil || p.platLook == nil {
 		return nil
 	}
-	if platformName != "" {
-		if plat, ok := p.platLook.GetPlatformByName(platformName); ok {
-			return plat
-		}
+	scope, ok := platform.ResolveRouteScope(p.platLook, platformName)
+	if !ok {
 		return nil
 	}
-	return p.resolveDefaultPlatform()
+	return scope.Platform
 }
 
 func effectiveEmptyAccountBehavior(plat *platform.Platform) platform.ReverseProxyEmptyAccountBehavior {

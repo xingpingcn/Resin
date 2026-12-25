@@ -13,6 +13,14 @@ func TestSubscriptionDefaultRoutingMigrationAndPersistence(t *testing.T) {
 	if err := repo.UpsertSubscription(sub); err != nil {
 		t.Fatal(err)
 	}
+	// Recreate v10 by rolling back both later migrations in order.
+	scopeDown, err := migrationsFS.ReadFile("migrations/state/000012_platform_subscription_ids.down.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.db.Exec(string(scopeDown)); err != nil {
+		t.Fatal(err)
+	}
 	down, err := migrationsFS.ReadFile("migrations/state/000011_subscription_default_routing.down.sql")
 	if err != nil {
 		t.Fatal(err)

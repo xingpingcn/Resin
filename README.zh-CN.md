@@ -147,7 +147,7 @@ curl http://127.0.0.1:2260/my-token/./https/api.ipify.org
 ### 筛选节点
 如果你的服务对节点有筛选要求，例如只需要某个地区的节点，或者只需要来自某个订阅源的节点，或者只需要名字匹配特定正则表达式的节点，可以使用 Resin 的 Platform 概念来实现。
 
-你可以打开 `http://127.0.0.1:2260/ui/platforms` Platform 管理页面，创建一个 Platform。例如希望只使用来自美国、香港的节点，你可以创建一个名为 “MyPlatform” 的 Platform，然后在地区过滤规则中填入：
+你可以打开 `http://127.0.0.1:2260/ui/platforms` Platform 管理页面，创建一个 Platform。如果只想在请求时选择地区，直接使用 `us`、`a-us` 等身份即可，无需填写地区规则。若要把一个平台固定限制在美国、香港，可以创建名为 “MyPlatform” 的 Platform，然后在地区过滤规则中填入：
 ```
 us
 hk
@@ -184,6 +184,40 @@ curl --proxy socks5h://127.0.0.1:2260 \
 ```
 curl http://127.0.0.1:2260/my-token/MyPlatform/https/api.ipify.org
 ```
+
+### 按订阅源 ID 分组与出口地区路由
+
+在平台管理中创建分组 `a`，勾选需要的订阅源。后台按订阅 UUID 保存分组，订阅改名后仍有效。无需为每个地区创建平台，也不必填写 `region_filters`。
+
+```json
+{
+  "name": "a",
+  "subscription_ids": ["SUBSCRIPTION_UUID_1", "SUBSCRIPTION_UUID_2"]
+}
+```
+
+HTTP 正向代理、SOCKS5 和反向代理都支持 `分组-地区.Account`。调用时将 `group=a`、`region=us` 组合为 `a-us`。地区取自节点的出口探测结果，缺少地区元数据时用出口 IP 查询 GeoIP，**不按订阅名或节点标签推断**。
+
+| 代理身份 | 路由范围 |
+| --- | --- |
+| `a-us.account_1` | 分组 a 的美国出口，按账号保持粘性 |
+| `a-jp.account_1` | 同一分组的日本出口，与美国租约独立 |
+| `a-us` | 分组 a 的美国出口，不指定账号 |
+| `a` | 分组 a 的所有允许地区 |
+| `us.account_1` | Default 平台的美国出口，按账号保持粘性 |
+| `us` 或 `-us` | Default 平台的美国出口，不指定账号 |
+| `.account_1` | Default 平台的所有允许地区，按账号保持粘性 |
+
+```bash
+curl -x http://127.0.0.1:2260 -U "a-us.account_1:my-token" https://api.ipify.org
+curl --proxy socks5h://127.0.0.1:2260 -U "a-jp.account_1:my-token" https://api.ipify.org
+curl http://127.0.0.1:2260/my-token/a-us.account_1/https/api.ipify.org
+```
+
+- 地区码为两位英文字母，大小写均可。可单独指定地区，或用最后一个连字符与分组名分隔。为兼容旧配置，已有完整同名平台优先，例如已存在 `a-us` 时仍使用原平台。新分组请避免同名冲突。
+- 指定地区只会收窄平台允许的范围。地区未知的节点不会入选；没有匹配出口时返回无可用节点，不跨地区回退。省略地区时仍遵守平台已有地区规则。
+- `subscription_ids` 留空（`[]`）表示所有允许默认路由的订阅，例如分组 `c` 可留空。显式勾选可纳入已关闭默认路由的来源，但已停用、缺失或已淘汰的来源不参与路由。全局节点按 hash 去重，同出口 IP 的线路仍按主备处理。分地区的租约在原平台下以 `@geo:us:account_1` 这样的账号键管理。
+- 未指定 Account 时，正向代理使用随机路由，反向代理仍遵循平台的空账号策略。
 
 ## 📖 进阶使用：粘性代理
 

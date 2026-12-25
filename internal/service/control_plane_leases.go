@@ -6,6 +6,7 @@ import (
 
 	"github.com/Resinat/Resin/internal/model"
 	"github.com/Resinat/Resin/internal/node"
+	"github.com/Resinat/Resin/internal/platform"
 	"github.com/Resinat/Resin/internal/routing"
 )
 
@@ -105,14 +106,14 @@ func (s *ControlPlaneService) InheritLeaseByPlatformName(platformName, parentAcc
 		return invalidArg("new_account: must differ from parent_account")
 	}
 
-	plat, ok := s.Pool.GetPlatformByName(platformName)
-	if !ok || plat == nil {
+	plat, ok := platform.ResolveRouteScope(s.Pool, platformName)
+	if !ok {
 		return notFound("platform not found")
 	}
 
 	parentLease := s.Router.ReadLease(model.LeaseKey{
 		PlatformID: plat.ID,
-		Account:    parentAccount,
+		Account:    routing.LeaseAccount(plat.Region, parentAccount),
 	})
 	nowNs := time.Now().UnixNano()
 	if parentLease == nil || parentLease.ExpiryNs < nowNs {
@@ -120,7 +121,7 @@ func (s *ControlPlaneService) InheritLeaseByPlatformName(platformName, parentAcc
 	}
 
 	next := *parentLease
-	next.Account = newAccount
+	next.Account = routing.LeaseAccount(plat.Region, newAccount)
 	if err := s.Router.UpsertLease(next); err != nil {
 		return internal("inherit lease", err)
 	}

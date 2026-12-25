@@ -24,6 +24,7 @@ type PlatformResponse struct {
 	ID                               string   `json:"id"`
 	Name                             string   `json:"name"`
 	StickyTTL                        string   `json:"sticky_ttl"`
+	SubscriptionIDs                  []string `json:"subscription_ids"`
 	RegexFilters                     []string `json:"regex_filters"`
 	RegionFilters                    []string `json:"region_filters"`
 	RoutableNodeCount                int      `json:"routable_node_count"`
@@ -42,6 +43,7 @@ func platformToResponse(p model.Platform) PlatformResponse {
 		ID:                               p.ID,
 		Name:                             p.Name,
 		StickyTTL:                        time.Duration(p.StickyTTLNs).String(),
+		SubscriptionIDs:                  append([]string{}, p.SubscriptionIDs...),
 		RegexFilters:                     append([]string(nil), p.RegexFilters...),
 		RegionFilters:                    append([]string(nil), p.RegionFilters...),
 		RoutableNodeCount:                0,
@@ -69,6 +71,7 @@ func (s *ControlPlaneService) withRoutableNodeCount(resp PlatformResponse) Platf
 type platformConfig struct {
 	Name                             string
 	StickyTTLNs                      int64
+	SubscriptionIDs                  []string
 	RegexFilters                     []string
 	RegionFilters                    []string
 	ReverseProxyMissAction           string
@@ -97,6 +100,7 @@ func (s *ControlPlaneService) defaultPlatformConfig(name string) platformConfig 
 	return platformConfig{
 		Name:                   name,
 		StickyTTLNs:            int64(s.EnvCfg.DefaultPlatformStickyTTL),
+		SubscriptionIDs:        []string{},
 		RegexFilters:           append([]string(nil), s.EnvCfg.DefaultPlatformRegexFilters...),
 		RegionFilters:          append([]string(nil), s.EnvCfg.DefaultPlatformRegionFilters...),
 		ReverseProxyMissAction: s.EnvCfg.DefaultPlatformReverseProxyMissAction,
@@ -114,6 +118,7 @@ func platformConfigFromModel(mp model.Platform) platformConfig {
 	return platformConfig{
 		Name:                             mp.Name,
 		StickyTTLNs:                      mp.StickyTTLNs,
+		SubscriptionIDs:                  append([]string(nil), mp.SubscriptionIDs...),
 		RegexFilters:                     append([]string(nil), mp.RegexFilters...),
 		RegionFilters:                    append([]string(nil), mp.RegionFilters...),
 		ReverseProxyMissAction:           mp.ReverseProxyMissAction,
@@ -129,6 +134,7 @@ func (cfg platformConfig) toModel(id string, updatedAtNs int64) model.Platform {
 		ID:                               id,
 		Name:                             cfg.Name,
 		StickyTTLNs:                      cfg.StickyTTLNs,
+		SubscriptionIDs:                  append([]string(nil), cfg.SubscriptionIDs...),
 		RegexFilters:                     append([]string(nil), cfg.RegexFilters...),
 		RegionFilters:                    append([]string(nil), cfg.RegionFilters...),
 		ReverseProxyMissAction:           cfg.ReverseProxyMissAction,
@@ -145,7 +151,7 @@ func (cfg platformConfig) toRuntime(id string) (*platform.Platform, error) {
 	if err != nil {
 		return nil, err
 	}
-	return platform.NewConfiguredPlatform(
+	plat := platform.NewConfiguredPlatform(
 		id,
 		cfg.Name,
 		compiledRegexFilters,
@@ -156,7 +162,9 @@ func (cfg platformConfig) toRuntime(id string) (*platform.Platform, error) {
 		cfg.ReverseProxyFixedAccountHeader,
 		cfg.AllocationPolicy,
 		cfg.PassiveCircuitBreakerDisabled,
-	), nil
+	)
+	plat.SetSubscriptionIDs(cfg.SubscriptionIDs)
+	return plat, nil
 }
 
 func validatePlatformMissAction(raw string) *ServiceError {
@@ -256,6 +264,11 @@ func setPlatformAllocationPolicy(cfg *platformConfig, policy string) *ServiceErr
 }
 
 func validatePlatformConfig(cfg *platformConfig, validateRegionFilters bool) *ServiceError {
+	ids, err := platform.NormalizeSubscriptionIDs(cfg.SubscriptionIDs)
+	if err != nil {
+		return invalidArg(err.Error())
+	}
+	cfg.SubscriptionIDs = ids
 	if validateRegionFilters {
 		if err := platform.ValidateRegionFilters(cfg.RegionFilters); err != nil {
 			return invalidArg(err.Error())
@@ -327,6 +340,7 @@ func (s *ControlPlaneService) GetPlatform(id string) (*PlatformResponse, error) 
 type CreatePlatformRequest struct {
 	Name                             *string  `json:"name"`
 	StickyTTL                        *string  `json:"sticky_ttl"`
+	SubscriptionIDs                  []string `json:"subscription_ids"`
 	RegexFilters                     []string `json:"regex_filters"`
 	RegionFilters                    []string `json:"region_filters"`
 	ReverseProxyMissAction           *string  `json:"reverse_proxy_miss_action"`
@@ -369,6 +383,9 @@ func (s *ControlPlaneService) CreatePlatform(req CreatePlatformRequest) (*Platfo
 	}
 	if req.RegionFilters != nil {
 		cfg.RegionFilters = req.RegionFilters
+	}
+	if req.SubscriptionIDs != nil {
+		cfg.SubscriptionIDs = req.SubscriptionIDs
 	}
 	if req.ReverseProxyMissAction != nil {
 		if err := setPlatformMissAction(&cfg, *req.ReverseProxyMissAction); err != nil {
@@ -474,6 +491,11 @@ func (s *ControlPlaneService) UpdatePlatform(id string, patchJSON json.RawMessag
 	} else if ok {
 		regionFiltersPatched = true
 		cfg.RegionFilters = filters
+	}
+	if ids, ok, err := patch.optionalStringSlice("subscription_ids"); err != nil {
+		return nil, err
+	} else if ok {
+		cfg.SubscriptionIDs = ids
 	}
 
 	if ma, ok, err := patch.optionalString("reverse_proxy_miss_action"); err != nil {
@@ -583,8 +605,9 @@ type PreviewFilterRequest struct {
 }
 
 type PlatformSpecFilter struct {
-	RegexFilters  []string `json:"regex_filters"`
-	RegionFilters []string `json:"region_filters"`
+	RegexFilters    []string `json:"regex_filters"`
+	RegionFilters   []string `json:"region_filters"`
+	SubscriptionIDs []string `json:"subscription_ids"`
 }
 
 // NodeSummary is the API response for a node.
@@ -722,27 +745,30 @@ func (s *ControlPlaneService) PreviewFilter(req PreviewFilterRequest) ([]NodeSum
 		return nil, invalidArg("exactly one of platform_id or platform_spec is required")
 	}
 
-	var regexFilters node.TagFilter
-	var regionFilters []string
-
+	var filter *platform.Platform
 	if hasPlatformID {
 		plat, ok := s.Pool.GetPlatform(*req.PlatformID)
 		if !ok {
 			return nil, notFound("platform not found")
 		}
-		regexFilters = plat.RegexFilters
-		regionFilters = plat.RegionFilters
+		filter = plat
 	} else {
-		compiled, err := platform.CompileRegexFilters(req.PlatformSpec.RegexFilters)
+		spec := req.PlatformSpec
+		compiled, err := platform.CompileRegexFilters(spec.RegexFilters)
 		if err != nil {
 			return nil, invalidArg(err.Error())
 		}
-		regexFilters = compiled
-		regionFilters = req.PlatformSpec.RegionFilters
-		if err := platform.ValidateRegionFilters(regionFilters); err != nil {
+		if err := platform.ValidateRegionFilters(spec.RegionFilters); err != nil {
 			return nil, invalidArg(err.Error())
 		}
+		ids, err := platform.NormalizeSubscriptionIDs(spec.SubscriptionIDs)
+		if err != nil {
+			return nil, invalidArg(err.Error())
+		}
+		filter = platform.NewPlatformWithTagFilter("", "", compiled, spec.RegionFilters)
+		filter.SetSubscriptionIDs(ids)
 	}
+	regionFilters := filter.RegionFilters
 
 	var subLookup node.SubLookupFunc
 	if s.Pool != nil {
@@ -750,7 +776,7 @@ func (s *ControlPlaneService) PreviewFilter(req PreviewFilterRequest) ([]NodeSum
 	}
 	var result []NodeSummary
 	s.Pool.Range(func(h node.Hash, entry *node.NodeEntry) bool {
-		if !entry.MatchTagFilter(regexFilters, subLookup) {
+		if !filter.MatchSources(entry, subLookup) {
 			return true
 		}
 		if len(regionFilters) > 0 {
@@ -758,7 +784,7 @@ func (s *ControlPlaneService) PreviewFilter(req PreviewFilterRequest) ([]NodeSum
 			if s.GeoIP != nil {
 				region = entry.GetRegion(s.GeoIP.Lookup)
 			}
-			if !platform.MatchRegionFilter(region, regionFilters) {
+			if !platform.MatchRegionFilter(strings.ToLower(region), regionFilters) {
 				return true
 			}
 		}

@@ -847,6 +847,19 @@ func TestReverseParsePath_PreservesEscapedPathForUpstream(t *testing.T) {
 	}
 }
 
+func TestReverseRegionalAccountBehavior(t *testing.T) {
+	group := &platform.Platform{Name: "a", ReverseProxyMissAction: "REJECT"}
+	rp := &ReverseProxy{platLook: &mockPlatformLookup{
+		platformNames: map[string]*platform.Platform{"a": group},
+	}}
+	if got := rp.resolvePlatformForAccountBehavior("a-us"); got != group {
+		t.Fatalf("regional reverse proxy lost base group account policy: %+v", got)
+	}
+	if got := rp.resolvePlatformForAccountBehavior("missing-us"); got != nil {
+		t.Fatalf("unknown group unexpectedly inherited a policy: %+v", got)
+	}
+}
+
 func TestResolveDefaultPlatform(t *testing.T) {
 	defaultPlat := &platform.Platform{
 		ID:                     platform.DefaultPlatformID,
@@ -864,7 +877,7 @@ func TestResolveDefaultPlatform(t *testing.T) {
 		events: NoOpEventEmitter{},
 	}
 
-	plat := rp.resolveDefaultPlatform()
+	plat := rp.resolvePlatformForAccountBehavior("")
 	if plat == nil {
 		t.Fatal("expected default platform, got nil")
 	}

@@ -3,6 +3,7 @@ package platform
 import (
 	"net/netip"
 	"regexp"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -30,8 +31,9 @@ type Platform struct {
 	Name string
 
 	// Filter configuration.
-	RegexFilters  node.TagFilter
-	RegionFilters []string // lowercase ISO codes, supports negation "!xx"
+	subscriptionIDs map[string]struct{} // compiled once before publication
+	RegexFilters    node.TagFilter
+	RegionFilters   []string // lowercase ISO codes, supports negation "!xx"
 
 	// Other config fields.
 	StickyTTLNs                      int64
@@ -44,7 +46,7 @@ type Platform struct {
 
 	// Routable view & its lock.
 	// viewMu serializes both FullRebuild and NotifyDirty.
-	view   atomic.Pointer[RoutableView]
+	view   atomic.Pointer[platformViews]
 	viewMu sync.Mutex
 }
 
@@ -62,14 +64,32 @@ func NewPlatformWithTagFilter(id, name string, regexFilters node.TagFilter, regi
 		RegexFilters:  regexFilters,
 		RegionFilters: regionFilters,
 	}
-	p.view.Store(NewRoutableView())
+	p.view.Store(newPlatformViews(nil))
 	return p
+}
+
+// SetSubscriptionIDs restricts a platform to the selected subscription sources.
+// Like tag filters, the set must be configured before publishing the platform.
+func (p *Platform) SetSubscriptionIDs(ids []string) {
+	p.subscriptionIDs = nil
+	if len(ids) > 0 {
+		p.subscriptionIDs = make(map[string]struct{}, len(ids))
+		for _, id := range ids {
+			p.subscriptionIDs[id] = struct{}{}
+		}
+	}
+}
+
+// MatchSources applies subscription scope and tag rules in one pass for both
+// routing and preview. A match requires a currently enabled holder.
+func (p *Platform) MatchSources(entry *node.NodeEntry, subLookup node.SubLookupFunc) bool {
+	return subLookup != nil && entry.MatchTagFilterForSubscriptions(p.RegexFilters, p.subscriptionIDs, subLookup)
 }
 
 // View returns the platform's routable view as a read-only interface.
 // External callers cannot Add/Remove/Clear — only FullRebuild and NotifyDirty can mutate.
 func (p *Platform) View() EgressIPView {
-	return p.view.Load()
+	return p.view.Load().all
 }
 
 // FullRebuild publishes a complete replacement so readers (in particular
@@ -83,10 +103,11 @@ func (p *Platform) FullRebuild(
 	p.viewMu.Lock()
 	defer p.viewMu.Unlock()
 
-	next := NewRoutableView()
+	next := newPlatformViews(geoLookup)
 	poolRange(func(h node.Hash, entry *node.NodeEntry) bool {
-		if ip := p.routableIP(entry, subLookup, geoLookup); ip.IsValid() {
-			next.SetEgressIP(h, ip)
+		ip, region := p.routableEgress(entry, subLookup, geoLookup)
+		if ip.IsValid() {
+			next.setEgress(h, ip, region)
 		}
 		return true
 	})
@@ -104,57 +125,47 @@ func (p *Platform) NotifyDirty(
 	p.viewMu.Lock()
 	defer p.viewMu.Unlock()
 
-	entry, ok := getEntry(h)
-	if !ok {
-		// Node was deleted from pool.
-		p.view.Load().Remove(h)
-		return
+	var ip netip.Addr
+	var region string
+	if entry, ok := getEntry(h); ok {
+		ip, region = p.routableEgress(entry, subLookup, geoLookup)
 	}
-
-	p.view.Load().SetEgressIP(h, p.routableIP(entry, subLookup, geoLookup))
+	v := p.view.Load()
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.geoLookup = geoLookup
+	v.setEgress(h, ip, region)
 }
 
-// routableIP checks all filter conditions for platform routability.
-func (p *Platform) routableIP(
+// routableEgress returns the probed address and region of an eligible node.
+func (p *Platform) routableEgress(
 	entry *node.NodeEntry,
 	subLookup node.SubLookupFunc,
 	geoLookup GeoLookupFunc,
-) netip.Addr {
-	// 0. Disabled nodes are never routable.
-	if entry.IsDisabledBySubscriptions(subLookup) {
-		return netip.Addr{}
+) (netip.Addr, string) {
+	// 1. Only healthy nodes with a matching, enabled source are routable.
+	if !entry.IsHealthy() || !p.MatchSources(entry, subLookup) {
+		return netip.Addr{}, ""
 	}
 
-	// 1. Healthy for routing (outbound ready + circuit not open).
-	if !entry.IsHealthy() {
-		return netip.Addr{}
-	}
-
-	// 2. Tag regex match.
-	if !entry.MatchTagFilter(p.RegexFilters, subLookup) {
-		return netip.Addr{}
-	}
-
-	// 3. Egress IP must be known.
+	// 2. Egress IP must be known.
 	egressIP := entry.GetEgressIP()
 	if !egressIP.IsValid() {
-		return netip.Addr{}
+		return netip.Addr{}, ""
 	}
 
-	// 4. Region filter (when configured).
-	if len(p.RegionFilters) > 0 {
-		region := entry.GetRegion(geoLookup)
-		if !MatchRegionFilter(region, p.RegionFilters) {
-			return netip.Addr{}
-		}
-	}
-
-	// 5. Has at least one latency record.
+	// 3. Has at least one latency record.
 	if !entry.HasLatency() {
-		return netip.Addr{}
+		return netip.Addr{}, ""
 	}
 
-	return egressIP
+	// 4. Always index the egress region. Static filters still bound what
+	// a request can select; an unknown region remains in the unfiltered view only.
+	region := strings.ToLower(entry.GetRegion(geoLookup))
+	if !MatchRegionFilter(region, p.RegionFilters) {
+		return netip.Addr{}, ""
+	}
+	return egressIP, region
 }
 
 // MatchRegionFilter applies include/exclude region filters.

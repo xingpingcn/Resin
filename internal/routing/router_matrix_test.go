@@ -156,7 +156,7 @@ func TestRandomRouteSamplesUniqueEgressIPsAndKeepsBackupLines(t *testing.T) {
 	counts := map[node.Hash]int{}
 	stats := NewIPLoadStats()
 	for i := 0; i < 4000; i++ {
-		h, err := randomRoute(plat, stats, pool, "cloudflare.com", []string{"cloudflare.com"}, 10*time.Minute)
+		h, err := randomRoute(platform.RouteScope{Platform: plat}, stats, pool, "cloudflare.com", []string{"cloudflare.com"}, 10*time.Minute)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -186,7 +186,7 @@ func TestRandomRoute_SingleNodeTrustsViewWithoutPoolValidation(t *testing.T) {
 	stats := NewIPLoadStats()
 
 	got, err := randomRoute(
-		plat,
+		platform.RouteScope{Platform: plat},
 		stats,
 		countingPool,
 		"example.com",
@@ -279,7 +279,7 @@ func TestChooseSameIPRotationCandidate_PicksLowestLatency(t *testing.T) {
 	)
 
 	hash, ok := chooseSameIPRotationCandidate(
-		plat,
+		platform.RouteScope{Platform: plat},
 		pool,
 		netip.MustParseAddr("198.51.100.77"),
 		"example.com",
@@ -492,7 +492,7 @@ func TestEgressStableFallbackAndStaleGroup(t *testing.T) {
 	stats := NewIPLoadStats()
 	for range 16 {
 		pool.rebuildPlatformView(plat)
-		got, err := randomRoute(plat, stats, pool, "missing.example", nil, time.Minute)
+		got, err := randomRoute(platform.RouteScope{Platform: plat}, stats, pool, "missing.example", nil, time.Minute)
 		if err != nil || got != want {
 			t.Fatalf("unstable fallback: got=%s want=%s err=%v", got, want, err)
 		}
@@ -503,7 +503,7 @@ func TestEgressStableFallbackAndStaleGroup(t *testing.T) {
 	mapped := netip.MustParseAddr("::ffff:192.0.2.4")
 	stats.Inc(mapped)
 	for range 50 {
-		got, err := randomRoute(plat, stats, pool, "cloudflare.com", nil, time.Minute)
+		got, err := randomRoute(platform.RouteScope{Platform: plat}, stats, pool, "cloudflare.com", nil, time.Minute)
 		if err != nil || got != other {
 			t.Fatalf("P2C ignored idle group: got=%s err=%v", got, err)
 		}
@@ -514,7 +514,7 @@ func TestEgressStableFallbackAndStaleGroup(t *testing.T) {
 	}
 	pool.removeEntry(other)
 	for range 50 {
-		got, err := randomRoute(plat, stats, pool, "cloudflare.com", nil, time.Minute)
+		got, err := randomRoute(platform.RouteScope{Platform: plat}, stats, pool, "cloudflare.com", nil, time.Minute)
 		if err != nil || got != want {
 			t.Fatalf("stale group masked healthy group: got=%s err=%v", got, err)
 		}

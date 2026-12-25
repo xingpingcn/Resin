@@ -79,10 +79,11 @@ const (
 )
 
 func (r *Router) RouteRequest(platName, account, target string) (RouteResult, error) {
-	plat, err := r.resolvePlatform(platName)
-	if err != nil {
-		return RouteResult{}, err
+	plat, ok := platform.ResolveRouteScope(r.pool, platName)
+	if !ok {
+		return RouteResult{}, ErrPlatformNotFound
 	}
+	var err error
 
 	targetDomain := netutil.ExtractDomain(target)
 	state := r.ensurePlatformState(plat.ID)
@@ -90,12 +91,12 @@ func (r *Router) RouteRequest(platName, account, target string) (RouteResult, er
 	if account == "" {
 		result, err = r.routeRandom(plat, state, targetDomain)
 	} else {
-		result, err = r.routeSticky(plat, state, account, targetDomain, time.Now())
+		result, err = r.routeSticky(plat, state, LeaseAccount(plat.Region, account), targetDomain, time.Now())
 	}
 	if err != nil {
 		return RouteResult{}, err
 	}
-	result = withPlatformContext(plat, result)
+	result = withPlatformContext(plat.Platform, result)
 	if r.nodeTagResolver != nil {
 		result.NodeTag = r.nodeTagResolver(result.NodeHash)
 	}
@@ -108,18 +109,15 @@ func withPlatformContext(plat *platform.Platform, res RouteResult) RouteResult {
 	return res
 }
 
-func (r *Router) resolvePlatform(platName string) (*platform.Platform, error) {
-	if platName == "" {
-		if p, ok := r.pool.GetPlatform(platform.DefaultPlatformID); ok {
-			return p, nil
-		}
-		return nil, ErrPlatformNotFound
+// LeaseAccount namespaces regional leases within the real platform, keeping
+// its load counters, cleanup and persisted lease keys intact. Escape literal
+// accounts with the reserved prefix so they cannot alias a regional lease.
+func LeaseAccount(region, account string) string {
+	const prefix = "@geo:"
+	if account == "" || (region == "" && !strings.HasPrefix(account, prefix)) {
+		return account
 	}
-	p, ok := r.pool.GetPlatformByName(platName)
-	if !ok {
-		return nil, ErrPlatformNotFound
-	}
-	return p, nil
+	return prefix + region + ":" + account
 }
 
 func (r *Router) ensurePlatformState(platformID string) *PlatformRoutingState {
@@ -130,7 +128,7 @@ func (r *Router) ensurePlatformState(platformID string) *PlatformRoutingState {
 }
 
 func (r *Router) routeRandom(
-	plat *platform.Platform,
+	plat platform.RouteScope,
 	state *PlatformRoutingState,
 	targetDomain string,
 ) (RouteResult, error) {
@@ -147,7 +145,7 @@ func (r *Router) routeRandom(
 }
 
 func (r *Router) routeSticky(
-	plat *platform.Platform,
+	plat platform.RouteScope,
 	state *PlatformRoutingState,
 	account string,
 	targetDomain string,
@@ -180,7 +178,7 @@ func (r *Router) routeSticky(
 }
 
 func (r *Router) decideStickyLease(
-	plat *platform.Platform,
+	plat platform.RouteScope,
 	state *PlatformRoutingState,
 	account string,
 	targetDomain string,
@@ -221,7 +219,7 @@ func (r *Router) decideStickyLease(
 }
 
 func (r *Router) createOrAbortStickyLease(
-	plat *platform.Platform,
+	plat platform.RouteScope,
 	state *PlatformRoutingState,
 	account string,
 	targetDomain string,
@@ -252,18 +250,18 @@ func (r *Router) createOrAbortStickyLease(
 
 // Recheck the indexed address against the live pool before touching or
 // replacing a lease. Probe feedback may still be propagating to the view.
-func (r *Router) liveLeaseNode(plat *platform.Platform, h node.Hash, ip netip.Addr) (uint64, bool) {
+func (r *Router) liveLeaseNode(plat platform.RouteScope, h node.Hash, ip netip.Addr) (uint64, bool) {
 	entry, ok := r.pool.GetEntry(h)
 	if !ok {
 		return 0, false
 	}
 	version := entry.RoutingVersion()
 	return version, entry.IsHealthy() && entry.GetEgressIP().Unmap() == ip.Unmap() &&
-		plat.View().ContainsEgress(h, ip)
+		plat.ContainsLiveEgress(h, ip, entry)
 }
 
 func (r *Router) tryLeaseHit(
-	plat *platform.Platform,
+	plat platform.RouteScope,
 	account string,
 	current Lease,
 	nowNs int64,
@@ -291,7 +289,7 @@ func (r *Router) tryLeaseHit(
 }
 
 func (r *Router) tryLeaseSameIPRotation(
-	plat *platform.Platform,
+	plat platform.RouteScope,
 	account string,
 	current Lease,
 	targetDomain string,
@@ -332,7 +330,7 @@ func (r *Router) tryLeaseSameIPRotation(
 }
 
 func (r *Router) createLease(
-	plat *platform.Platform,
+	plat platform.RouteScope,
 	state *PlatformRoutingState,
 	targetDomain string,
 	now time.Time,
@@ -410,7 +408,7 @@ func (r *Router) emitLeaseEvent(event LeaseEvent) {
 }
 
 func (r *Router) selectLiveRandomRoute(
-	plat *platform.Platform,
+	plat platform.RouteScope,
 	stats *IPLoadStats,
 	targetDomain string,
 ) (node.Hash, netip.Addr, uint64, error) {
@@ -425,7 +423,7 @@ func (r *Router) selectLiveRandomRoute(
 		if entry, ok := r.pool.GetEntry(h); ok {
 			version := entry.RoutingVersion()
 			ip := entry.GetEgressIP().Unmap()
-			if entry.IsHealthy() && plat.View().ContainsEgress(h, ip) {
+			if entry.IsHealthy() && plat.ContainsLiveEgress(h, ip, entry) {
 				// Use the validated address for the result and any new lease.
 				return h, ip, version, nil
 			}
@@ -435,7 +433,7 @@ func (r *Router) selectLiveRandomRoute(
 }
 
 func chooseSameIPRotationCandidate(
-	plat *platform.Platform,
+	plat platform.RouteScope,
 	pool PoolAccessor,
 	targetIP netip.Addr,
 	targetDomain string,

@@ -34,6 +34,7 @@ import {
   toPlatformCreateInput,
   type PlatformFormValues,
 } from "./formModel";
+import { PlatformSubscriptionPicker } from "./PlatformSubscriptionPicker";
 import type { Platform } from "./types";
 
 const ZERO_UUID = "00000000-0000-0000-0000-000000000000";
@@ -342,6 +343,8 @@ export function PlatformPage() {
                 </div>
               </div>
 
+              <PlatformSubscriptionPicker control={createForm.control} />
+
               <div className="field-group">
                 <label className="field-label" htmlFor="create-regex">
                   {t("节点名正则过滤规则（可选）")}
@@ -368,9 +371,10 @@ export function PlatformPage() {
                   placeholder={t("每行一条，如 hk / us / !hk")}
                   {...createForm.register("region_filters_text")}
                 />
-                <p className="muted" style={{ marginTop: 4, fontSize: 12 }}>
+                <div className="muted" style={{ marginTop: 4, fontSize: 12 }}>
+                  <div>{t("默认支持按出口 GeoIP 筛选。只需创建分组 a，调用时用 a-us 选择美国出口，不必逐组填写地区规则。")}</div>
                   {t("支持反选：以 ! 开头可排除地区（如 !hk）。可与正选混用，最终结果为“先正选再排除”。")}
-                </p>
+                </div>
               </div>
 
               <div className="detail-actions">

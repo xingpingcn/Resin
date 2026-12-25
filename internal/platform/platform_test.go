@@ -48,6 +48,36 @@ func TestPlatform_EvaluateNode_AllPass(t *testing.T) {
 	}
 }
 
+func TestPlatform_EvaluateNode_SubscriptionIDsScopeAndExplicitOptIn(t *testing.T) {
+	h := makeHash(`{"type":"ss","server":"subscription-scope"}`)
+	entry := makeFullyRoutableEntry(h, "selected", "other")
+	lookup := func(subID string, _ node.Hash) (string, bool, []string, bool, bool) {
+		switch subID {
+		case "selected":
+			return "Selected", true, []string{"node"}, true, true
+		case "other":
+			return "Other", true, []string{"node"}, false, true
+		default:
+			return "", false, nil, false, false
+		}
+	}
+
+	// The selected source is explicitly scoped and may be default-routing
+	// disabled. The unselected source must not make the node eligible.
+	p := NewPlatform("p1", "a-us", nil, []string{"us"})
+	p.SetSubscriptionIDs([]string{"selected"})
+	p.FullRebuild(func(fn func(node.Hash, *node.NodeEntry) bool) { fn(h, entry) }, lookup, usGeoLookup)
+	if p.View().Size() != 1 {
+		t.Fatalf("explicitly selected subscription should be routable, got %d", p.View().Size())
+	}
+
+	p.SetSubscriptionIDs([]string{"missing"})
+	p.FullRebuild(func(fn func(node.Hash, *node.NodeEntry) bool) { fn(h, entry) }, lookup, usGeoLookup)
+	if p.View().Size() != 0 {
+		t.Fatalf("node from an unselected subscription should not be routable, got %d", p.View().Size())
+	}
+}
+
 func TestPlatform_EvaluateNode_CircuitOpen(t *testing.T) {
 	p := NewPlatform("p1", "Test", nil, nil)
 	h := makeHash(`{"type":"ss"}`)
