@@ -5,8 +5,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/Resinat/Resin/internal/node"
+	"github.com/puzpuzpuz/xsync/v4"
 )
 
 // Lease represents a sticky routing lease.
@@ -95,7 +95,7 @@ func (s *IPLoadStats) Inc(ip netip.Addr) {
 	if !ip.IsValid() {
 		return
 	}
-	ctr, _ := s.counts.LoadOrStore(ip, new(atomic.Int64))
+	ctr, _ := s.counts.LoadOrStore(ip.Unmap(), new(atomic.Int64))
 	ctr.Add(1)
 }
 
@@ -104,7 +104,7 @@ func (s *IPLoadStats) Dec(ip netip.Addr) {
 	if !ip.IsValid() {
 		return
 	}
-	if ctr, ok := s.counts.Load(ip); ok {
+	if ctr, ok := s.counts.Load(ip.Unmap()); ok {
 		ctr.Add(-1)
 		// We don't remove zero counters to avoid race conditions with concurrent Inc.
 		// Since the set of egress IPs is bounded (by number of nodes), this leakage
@@ -117,7 +117,7 @@ func (s *IPLoadStats) Get(ip netip.Addr) int64 {
 	if !ip.IsValid() {
 		return 0
 	}
-	if ctr, ok := s.counts.Load(ip); ok {
+	if ctr, ok := s.counts.Load(ip.Unmap()); ok {
 		return ctr.Load()
 	}
 	return 0

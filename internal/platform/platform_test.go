@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"math/rand/v2"
 	"net/netip"
 	"regexp"
 	"testing"
@@ -349,4 +350,48 @@ func TestPlatform_FullRebuild_ClearsOld(t *testing.T) {
 	if p.View().Contains(h2) {
 		t.Fatal("h2 should have been removed by rebuild")
 	}
+}
+
+func TestPlatform_EgressGroupsFollowDirtyAndRebuild(t *testing.T) {
+	p := NewPlatform("p", "test", nil, nil)
+	filtered := NewPlatform("q", "filtered", nil, []string{"jp"})
+	h := makeHash("moving")
+	entry := makeFullyRoutableEntry(h, "sub1")
+	get := func(node.Hash) (*node.NodeEntry, bool) { return entry, entry != nil }
+	rebuild := func(fn func(node.Hash, *node.NodeEntry) bool) { fn(h, entry) }
+	p.FullRebuild(rebuild, alwaysLookup, usGeoLookup)
+	filtered.FullRebuild(rebuild, alwaysLookup, usGeoLookup)
+	check := func(plat *Platform, want netip.Addr) {
+		t.Helper()
+		view := plat.View()
+		ip, lines, ok := view.RandomPickEgressGroup(rand.New(rand.NewPCG(1, 2)))
+		if !want.IsValid() {
+			if ok || view.EgressIPCount() != 0 || plat.View().Size() != 0 {
+				t.Fatal("ineligible node still selectable")
+			}
+		} else if !ok || ip != want || len(lines) != 1 || lines[0] != h || view.EgressIPCount() != 1 || plat.View().Size() != 1 {
+			t.Fatalf("expected only %s at %s; got %v at %s", h, want, lines, ip)
+		}
+	}
+	check(p, entry.GetEgressIP())
+	check(filtered, netip.Addr{})
+	dirty := func() { p.NotifyDirty(h, get, alwaysLookup, usGeoLookup) }
+	entry.SetEgressIP(netip.MustParseAddr("2001:db8::1"))
+	dirty()
+	check(p, entry.GetEgressIP())
+	entry.SetEgressIP(netip.Addr{})
+	dirty()
+	check(p, netip.Addr{})
+	entry.SetEgressIP(netip.MustParseAddr("192.0.2.4"))
+	dirty()
+	check(p, entry.GetEgressIP())
+	entry.CircuitOpenSince.Store(time.Now().UnixNano())
+	dirty()
+	check(p, netip.Addr{})
+	entry.CircuitOpenSince.Store(0)
+	dirty()
+	check(p, entry.GetEgressIP())
+	entry = nil
+	dirty()
+	check(p, netip.Addr{})
 }

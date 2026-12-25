@@ -1,8 +1,10 @@
 package routing
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/netip"
 	"sync/atomic"
 	"testing"
@@ -122,6 +124,52 @@ func TestRouteRequest_EmptyAccount_TransientMissingEntryRetriesOnce(t *testing.T
 	}
 	if res.NodeHash != h {
 		t.Fatalf("unexpected selected node after retry: got=%s want=%s", res.NodeHash.Hex(), h.Hex())
+	}
+}
+
+func TestRandomRouteSamplesUniqueEgressIPsAndKeepsBackupLines(t *testing.T) {
+	pool := newRouterTestPool()
+	plat := platform.NewPlatform("plat-egress-groups", "Plat-Egress-Groups", nil, nil)
+	pool.addPlatform(plat)
+
+	var shared []node.Hash
+	for i := 0; i < 16; i++ {
+		h, entry := newRoutableEntry(t, fmt.Sprintf(`{"shared-line":%d}`, i), "198.51.100.51")
+		pool.addEntry(h, entry)
+		shared = append(shared, h)
+	}
+	unique, entry := newRoutableEntry(t, `{"unique-line":true}`, "198.51.100.52")
+	pool.addEntry(unique, entry)
+	pool.rebuildPlatformView(plat)
+
+	grouped := plat.View()
+	if groups := grouped.EgressIPCount(); groups != 2 {
+		t.Fatalf("expected 2 routable IP groups, got %d", groups)
+	}
+	primary := shared[0]
+	for _, h := range shared[1:] {
+		if bytes.Compare(h[:], primary[:]) < 0 {
+			primary = h
+		}
+	}
+
+	counts := map[node.Hash]int{}
+	stats := NewIPLoadStats()
+	for i := 0; i < 4000; i++ {
+		h, err := randomRoute(plat, stats, pool, "cloudflare.com", []string{"cloudflare.com"}, 10*time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		counts[h]++
+		if h != primary && h != unique {
+			t.Fatalf("selected a non-primary same-IP backup line: %s", h)
+		}
+	}
+	if counts[primary] < 1800 || counts[primary] > 2200 {
+		t.Fatalf("16 same-IP lines biased selection away from one unique IP: primary=%d unique=%d", counts[primary], counts[unique])
+	}
+	if counts[unique] < 1800 || counts[unique] > 2200 {
+		t.Fatalf("unique IP group not sampled approximately uniformly: primary=%d unique=%d", counts[primary], counts[unique])
 	}
 }
 
@@ -374,5 +422,108 @@ func TestLeaseCleaner_SweepExpiresLeaseDeterministically(t *testing.T) {
 	}
 	if !foundExpire {
 		t.Fatal("expected LeaseExpire event from sweep")
+	}
+}
+
+func TestEgressPrimaryByTargetAndStickyFailover(t *testing.T) {
+	pool := newRouterTestPool()
+	plat := platform.NewPlatform("same-ip", "same-ip", nil, nil)
+	pool.addPlatform(plat)
+	a, first := newRoutableEntry(t, "a", "192.0.2.1")
+	b, second := newRoutableEntry(t, "b", "::ffff:192.0.2.1")
+	c, third := newRoutableEntry(t, "c", "192.0.2.1")
+	pool.addEntry(a, first)
+	pool.addEntry(b, second)
+	pool.addEntry(c, third)
+	now := time.Now()
+	// Even a slower target sample must outrank another line's unrelated
+	// authority, while an expired target sample is not a candidate.
+	first.LatencyTable.LoadEntry("example.com", node.DomainLatencyStats{Ewma: 200 * time.Millisecond, LastUpdated: now})
+	second.LatencyTable.LoadEntry("example.com", node.DomainLatencyStats{Ewma: time.Millisecond, LastUpdated: now.Add(-time.Hour)})
+	second.LatencyTable.LoadEntry("example.net", node.DomainLatencyStats{Ewma: 20 * time.Millisecond, LastUpdated: now})
+	third.LatencyTable.LoadEntry("cloudflare.com", node.DomainLatencyStats{Ewma: 10 * time.Millisecond, LastUpdated: now})
+	pool.rebuildPlatformView(plat)
+	if plat.View().EgressIPCount() != 1 {
+		t.Fatal("mapped address split a group")
+	}
+	router := newTestRouter(pool, nil)
+	state := router.ensurePlatformState(plat.ID)
+	ip := first.GetEgressIP()
+	check := func(account, domain string, want node.Hash, created bool) {
+		t.Helper()
+		got, err := router.RouteRequest(plat.Name, account, "https://"+domain)
+		if err != nil || got.NodeHash != want || got.EgressIP != ip || got.LeaseCreated != created {
+			t.Fatalf("account=%q target=%s got=%+v err=%v want=%s created=%v", account, domain, got, err, want, created)
+		}
+	}
+	check("", "example.com", a, false)
+	check("", "example.net", b, false)
+	check("", "example.org", c, false)
+	check("sticky", "example.com", a, true)
+	lease, _ := state.Leases.GetLease("sticky")
+	check("sticky", "example.net", a, false)
+	// Feedback has not yet updated the view. Don't rotate onto the failed
+	// primary or an address that has drifted out of the indexed group.
+	first.CircuitOpenSince.Store(now.UnixNano())
+	check("sticky", "example.net", b, false)
+	second.SetEgressIP(netip.MustParseAddr("192.0.2.2"))
+	check("sticky", "example.net", c, false)
+	got, ok := state.Leases.GetLease("sticky")
+	if !ok || got.ExpiryNs != lease.ExpiryNs || got.CreatedAtNs != lease.CreatedAtNs || state.IPLoadStats.Get(ip) != 1 {
+		t.Fatal("same-IP failover changed expiry, creation time or IP load")
+	}
+	first.CircuitOpenSince.Store(0)
+	pool.rebuildPlatformView(plat)
+	check("sticky", "example.com", c, false)
+}
+
+func TestEgressStableFallbackAndStaleGroup(t *testing.T) {
+	pool := newRouterTestPool()
+	plat := platform.NewPlatform("p", "p", nil, nil)
+	pool.addPlatform(plat)
+	a, e1 := newRoutableEntry(t, "a", "192.0.2.4")
+	b, e2 := newRoutableEntry(t, "b", "192.0.2.4")
+	pool.addEntry(a, e1)
+	pool.addEntry(b, e2)
+	want := a
+	if bytes.Compare(b[:], a[:]) < 0 {
+		want = b
+	}
+	stats := NewIPLoadStats()
+	for range 16 {
+		pool.rebuildPlatformView(plat)
+		got, err := randomRoute(plat, stats, pool, "missing.example", nil, time.Minute)
+		if err != nil || got != want {
+			t.Fatalf("unstable fallback: got=%s want=%s err=%v", got, want, err)
+		}
+	}
+	other, e3 := newRoutableEntry(t, "other", "192.0.2.5")
+	pool.addEntry(other, e3)
+	pool.rebuildPlatformView(plat)
+	mapped := netip.MustParseAddr("::ffff:192.0.2.4")
+	stats.Inc(mapped)
+	for range 50 {
+		got, err := randomRoute(plat, stats, pool, "cloudflare.com", nil, time.Minute)
+		if err != nil || got != other {
+			t.Fatalf("P2C ignored idle group: got=%s err=%v", got, err)
+		}
+	}
+	stats.Dec(e1.GetEgressIP())
+	if stats.Get(mapped) != 0 {
+		t.Fatal("mapped IP load leaked")
+	}
+	pool.removeEntry(other)
+	for range 50 {
+		got, err := randomRoute(plat, stats, pool, "cloudflare.com", nil, time.Minute)
+		if err != nil || got != want {
+			t.Fatalf("stale group masked healthy group: got=%s err=%v", got, err)
+		}
+	}
+	pool.removeEntry(b)
+	pool.rebuildPlatformView(plat)
+	e1.SetEgressIP(netip.MustParseAddr("192.0.2.6"))
+	router := newTestRouter(pool, nil)
+	if _, err := router.RouteRequest(plat.Name, "new-account", "example.com"); !errors.Is(err, ErrNoAvailableNodes) {
+		t.Fatalf("issued a lease on a stale IP: %v", err)
 	}
 }

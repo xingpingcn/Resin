@@ -1,8 +1,10 @@
 package routing
 
 import (
+	"bytes"
 	"errors"
 	"math/rand/v2"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -18,11 +20,8 @@ var randomRouteRNGPool = sync.Pool{
 	},
 }
 
-// randomRoute selects a routable node using P2C with latency/load scoring.
-// It intentionally trusts Platform.View as the routable source of truth and
-// does not do extra pool scans/availability validation on the hot path.
-// Post-pick race handling (node removed right after selection) is handled by
-// the caller in RouteRequest.
+// randomRoute samples distinct egress IPs, not lines. A backup increases
+// redundancy without increasing the IP's probability of entering P2C.
 func randomRoute(
 	plat *platform.Platform,
 	stats *IPLoadStats,
@@ -32,63 +31,73 @@ func randomRoute(
 	p2cWindow time.Duration,
 ) (node.Hash, error) {
 	view := plat.View()
-	size := view.Size()
-	if size == 0 {
-		return node.Zero, ErrNoAvailableNodes
-	}
-
 	rng := randomRouteRNGPool.Get().(*rand.Rand)
 	defer randomRouteRNGPool.Put(rng)
-
-	pick := func() (node.Hash, bool) {
-		return view.RandomPick(rng)
-	}
-
-	// Pick 1st candidate.
-	h1, ok1 := pick()
-	if !ok1 {
+	ip1, lines1, ok := view.RandomPickEgressGroup(rng)
+	if !ok {
 		return node.Zero, ErrNoAvailableNodes
 	}
+	ip2, lines2, hasSecond := view.RandomPickOtherEgressGroup(rng, ip1)
+	if !hasSecond && len(lines1) == 1 {
+		// Preserve the single-node fast path. selectLiveRandomRoute performs
+		// the pool lookup and retries a transient miss.
+		return lines1[0], nil
+	}
 
-	// If view has one node, use it directly.
-	if size == 1 {
+	now := time.Now()
+	h1, ok1 := bestEgressNode(pool, ip1, lines1, targetDomain, authorities, now, p2cWindow)
+	h2, ok2 := bestEgressNode(pool, ip2, lines2, targetDomain, authorities, now, p2cWindow)
+	switch {
+	case !ok1 && !ok2:
+		return node.Zero, ErrNoAvailableNodes
+	case !ok1:
+		return h2, nil
+	case !ok2:
 		return h1, nil
 	}
 
-	// Pick 2nd candidate; best-effort to make it distinct.
-	h2, ok2 := pick()
-	if !ok2 {
-		return h1, nil
-	}
-	if h2 == h1 {
-		for i := 0; i < 3; i++ {
-			candidate, ok := pick()
-			if !ok {
-				break
-			}
-			if candidate != h1 {
-				h2 = candidate
-				break
-			}
-		}
-		if h2 == h1 {
-			return h1, nil
-		}
-	}
-
-	// Determine effective latency for comparison.
 	lat1, lat2 := compareLatencies(h1, h2, pool, targetDomain, authorities, p2cWindow)
-
-	// Calculate scores.
-	s1 := calculateScore(h1, lat1, plat, stats, pool)
-	s2 := calculateScore(h2, lat2, plat, stats, pool)
-
-	// Lower score is better.
-	selected := h2 // favor h2 on tie
-	if s1 < s2 {
-		selected = h1
+	if calculateScore(stats.Get(ip1), lat1, plat) < calculateScore(stats.Get(ip2), lat2, plat) {
+		return h1, nil
 	}
-	return selected, nil
+	return h2, nil
+}
+
+// bestEgressNode is shared by new routes and same-IP lease failover. Never
+// compare a target observation against an unrelated authority measurement.
+// Hash order makes ties and missing samples stable across rebuilds.
+func bestEgressNode(
+	pool PoolAccessor, ip netip.Addr, lines []node.Hash, target string,
+	authorities []string, now time.Time, window time.Duration,
+) (node.Hash, bool) {
+	const (
+		noSample = iota
+		authoritySample
+		targetSample
+	)
+	bestRank := -1
+	var best node.Hash
+	var bestLatency time.Duration
+	for _, h := range lines {
+		entry, ok := pool.GetEntry(h)
+		if !ok || !entry.IsHealthy() || entry.GetEgressIP().Unmap() != ip {
+			continue
+		}
+		rank := noSample
+		latency, found := lookupRecentDomainLatency(entry, target, now, window)
+		if found {
+			rank = targetSample
+		} else if bestRank < targetSample {
+			if latency, found = averageRecentAuthorityLatency(entry, authorities, now, window); found {
+				rank = authoritySample
+			}
+		}
+		if rank > bestRank || (rank == bestRank && (latency < bestLatency ||
+			(latency == bestLatency && bytes.Compare(h[:], best[:]) < 0))) {
+			best, bestRank, bestLatency = h, rank, latency
+		}
+	}
+	return best, bestRank >= 0
 }
 
 // compareLatencies determines the latency values for h1 and h2.
@@ -135,27 +144,7 @@ func isRecent(t time.Time, now time.Time, window time.Duration) bool {
 
 // calculateScore computes the score for a node based on platform allocation policy.
 // Lower is better.
-func calculateScore(
-	h node.Hash,
-	latency time.Duration,
-	plat *platform.Platform,
-	stats *IPLoadStats,
-	pool PoolAccessor,
-) float64 {
-	entry, _ := pool.GetEntry(h)
-	// If entry is nil (race), treat as high load/latency?
-	// But we hold ref via pool, only deletion removes it.
-	// Assuming existence since we just picked it from view.
-
-	// Lease count from stats.
-	var leaseCount int64
-	if entry != nil {
-		ip := entry.GetEgressIP()
-		if ip.IsValid() {
-			leaseCount = stats.Get(ip)
-		}
-	}
-
+func calculateScore(leaseCount int64, latency time.Duration, plat *platform.Platform) float64 {
 	// If latency is 0 (empty/incompatible), score = LeaseCount strictly.
 	if latency <= 0 {
 		return float64(leaseCount)
