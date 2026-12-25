@@ -2,6 +2,7 @@ package routing_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/netip"
 	"regexp"
 	"sync"
@@ -498,4 +499,99 @@ func TestRestoreLeasesExists(t *testing.T) {
 	router := makeRouter(pool, nil)
 	// Just verify it doesn't panic on empty slice.
 	router.RestoreLeases(nil)
+}
+
+func TestEgressFeedbackChangesGroupWithoutMovingHealthyLease(t *testing.T) {
+	pool, subs := setupPool(t)
+	a := makeRoutableNode(t, pool, subs, "a", "192.0.2.1", "example.com", time.Millisecond)
+	b := makeRoutableNode(t, pool, subs, "b", "192.0.2.1", "example.com", 2*time.Millisecond)
+	plat, _ := pool.GetPlatform(platID)
+	router := makeRouter(pool, nil)
+	oldIP := netip.MustParseAddr("192.0.2.1")
+	newIP := netip.MustParseAddr("192.0.2.2")
+	check := func(h node.Hash, created bool) {
+		t.Helper()
+		res, err := router.RouteRequest(platName, "sticky", "https://example.com")
+		if err != nil || res.NodeHash != h || res.LeaseCreated != created || res.EgressIP != oldIP {
+			t.Fatalf("unexpected sticky result: %+v %v", res, err)
+		}
+	}
+	check(a, true)
+	pool.UpdateNodeEgressIP(a, &newIP, nil)
+	if plat.View().EgressIPCount() != 2 || !plat.View().ContainsEgress(a, newIP) || plat.View().ContainsEgress(a, oldIP) {
+		t.Fatal("IP update did not move the primary")
+	}
+	check(b, false)
+	pool.UpdateNodeEgressIP(a, &netip.Addr{}, nil)
+	if plat.View().Size() != 1 || plat.View().EgressIPCount() != 1 || plat.View().Contains(a) {
+		t.Fatal("invalid IP retained after feedback")
+	}
+	pool.UpdateNodeEgressIP(a, &oldIP, nil)
+	pool.RebuildAllPlatforms()
+	check(b, false)
+	pool.RemoveNodeFromSub(b, "sub-1")
+	check(a, false)
+	if plat.View().Size() != 1 || len(plat.View().EgressGroup(oldIP)) != 1 {
+		t.Fatal("removed node still indexed")
+	}
+}
+
+func TestEgressConcurrentRouteAndRebuild(t *testing.T) {
+	pool, subs := setupPool(t)
+	primary := makeRoutableNode(t, pool, subs, "primary", "192.0.2.1", "example.com", time.Millisecond)
+	backup := makeRoutableNode(t, pool, subs, "backup", "192.0.2.1", "example.com", 2*time.Millisecond)
+	router := makeRouter(pool, nil)
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for i := range 1000 {
+				account := ""
+				if i%2 == 0 {
+					account = "sticky"
+				}
+				got, err := router.RouteRequest(platName, account, "https://example.com")
+				if err != nil || got.NodeHash != primary {
+					t.Errorf("incomplete platform snapshot: got=%s err=%v", got.NodeHash, err)
+					return
+				}
+			}
+		})
+	}
+	wg.Go(func() {
+		for range 100 {
+			pool.RebuildAllPlatforms()
+		}
+	})
+	wg.Go(func() {
+		ip := netip.MustParseAddr("192.0.2.1")
+		for range 100 {
+			pool.UpdateNodeEgressIP(backup, &netip.Addr{}, nil)
+			pool.UpdateNodeEgressIP(backup, &ip, nil)
+		}
+	})
+	wg.Wait()
+}
+
+func BenchmarkRouteEgress(b *testing.B) {
+	for _, width := range []int{1, 2, 8, 64} {
+		b.Run(fmt.Sprintf("lines-per-ip-%d", width), func(b *testing.B) {
+			pool, subs := setupPool(b)
+			for i := range 1024 {
+				group := i / width
+				ip := netip.AddrFrom4([4]byte{10, 0, byte(group / 256), byte(group)})
+				makeRoutableNode(b, pool, subs, fmt.Sprintf(`{"id":%d}`, i), ip.String(), "example.com", time.Duration(i%width+1)*time.Millisecond)
+			}
+			router := makeRouter(pool, nil)
+			b.ReportAllocs()
+			b.ResetTimer()
+			b.RunParallel(func(pb *testing.PB) {
+				for pb.Next() {
+					if _, err := router.RouteRequest(platName, "", "https://example.com"); err != nil {
+						b.Error(err)
+						return
+					}
+				}
+			})
+		})
+	}
 }

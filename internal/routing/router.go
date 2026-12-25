@@ -3,7 +3,6 @@ package routing
 import (
 	"errors"
 	"fmt"
-	"math"
 	"net/netip"
 	"strings"
 	"time"
@@ -135,14 +134,14 @@ func (r *Router) routeRandom(
 	state *PlatformRoutingState,
 	targetDomain string,
 ) (RouteResult, error) {
-	h, entry, version, err := r.selectLiveRandomRoute(plat, state.IPLoadStats, targetDomain)
+	h, ip, version, err := r.selectLiveRandomRoute(plat, state.IPLoadStats, targetDomain)
 	if err != nil {
 		return RouteResult{}, err
 	}
 	return RouteResult{
 		NodeVersion:  version,
 		NodeHash:     h,
-		EgressIP:     entry.GetEgressIP(),
+		EgressIP:     ip,
 		LeaseCreated: false,
 	}, nil
 }
@@ -251,18 +250,26 @@ func (r *Router) createOrAbortStickyLease(
 	return newLease, xsync.UpdateOp, createdResult, nil
 }
 
+// Recheck the indexed address against the live pool before touching or
+// replacing a lease. Probe feedback may still be propagating to the view.
+func (r *Router) liveLeaseNode(plat *platform.Platform, h node.Hash, ip netip.Addr) (uint64, bool) {
+	entry, ok := r.pool.GetEntry(h)
+	if !ok {
+		return 0, false
+	}
+	version := entry.RoutingVersion()
+	return version, entry.IsHealthy() && entry.GetEgressIP().Unmap() == ip.Unmap() &&
+		plat.View().ContainsEgress(h, ip)
+}
+
 func (r *Router) tryLeaseHit(
 	plat *platform.Platform,
 	account string,
 	current Lease,
 	nowNs int64,
 ) (Lease, RouteResult, bool) {
-	entry, ok := r.pool.GetEntry(current.NodeHash)
+	version, ok := r.liveLeaseNode(plat, current.NodeHash, current.EgressIP)
 	if !ok {
-		return Lease{}, RouteResult{}, false
-	}
-	version := entry.RoutingVersion()
-	if !entry.IsHealthy() || !plat.View().Contains(current.NodeHash) || entry.GetEgressIP() != current.EgressIP {
 		return Lease{}, RouteResult{}, false
 	}
 
@@ -302,12 +309,8 @@ func (r *Router) tryLeaseSameIPRotation(
 		return Lease{}, RouteResult{}, false
 	}
 
-	entry, ok := r.pool.GetEntry(bestHash)
+	version, ok := r.liveLeaseNode(plat, bestHash, current.EgressIP)
 	if !ok {
-		return Lease{}, RouteResult{}, false
-	}
-	version := entry.RoutingVersion()
-	if !entry.IsHealthy() || entry.GetEgressIP() != current.EgressIP {
 		return Lease{}, RouteResult{}, false
 	}
 	newLease := current
@@ -335,7 +338,7 @@ func (r *Router) createLease(
 	now time.Time,
 	nowNs int64,
 ) (Lease, RouteResult, error) {
-	h, entry, version, err := r.selectLiveRandomRoute(plat, state.IPLoadStats, targetDomain)
+	h, ip, version, err := r.selectLiveRandomRoute(plat, state.IPLoadStats, targetDomain)
 	if err != nil {
 		return Lease{}, RouteResult{}, err
 	}
@@ -346,7 +349,7 @@ func (r *Router) createLease(
 
 	lease := Lease{
 		NodeHash:       h,
-		EgressIP:       entry.GetEgressIP(),
+		EgressIP:       ip,
 		CreatedAtNs:    nowNs,
 		ExpiryNs:       now.Add(time.Duration(ttl)).UnixNano(),
 		LastAccessedNs: nowNs,
@@ -410,27 +413,25 @@ func (r *Router) selectLiveRandomRoute(
 	plat *platform.Platform,
 	stats *IPLoadStats,
 	targetDomain string,
-) (node.Hash, *node.NodeEntry, uint64, error) {
-	var lastMissing node.Hash
+) (node.Hash, netip.Addr, uint64, error) {
 	for i := 0; i < livePickAttempts; i++ {
 		h, err := randomRoute(plat, stats, r.pool, targetDomain, r.authorities(), r.p2cWindow())
 		if err != nil {
-			return node.Zero, nil, 0, err
-		}
-		entry, ok := r.pool.GetEntry(h)
-		if ok {
-			version := entry.RoutingVersion()
-			if entry.IsHealthy() {
-				return h, entry, version, nil
+			if err == ErrNoAvailableNodes && plat.View().Size() > 0 {
+				continue
 			}
-
+			return node.Zero, netip.Addr{}, 0, err
 		}
-		lastMissing = h
+		if entry, ok := r.pool.GetEntry(h); ok {
+			version := entry.RoutingVersion()
+			ip := entry.GetEgressIP().Unmap()
+			if entry.IsHealthy() && plat.View().ContainsEgress(h, ip) {
+				// Use the validated address for the result and any new lease.
+				return h, ip, version, nil
+			}
+		}
 	}
-	if lastMissing != node.Zero {
-		return node.Zero, nil, 0, fmt.Errorf("%w: selected node %s no longer in pool", ErrNoAvailableNodes, lastMissing.Hex())
-	}
-	return node.Zero, nil, 0, ErrNoAvailableNodes
+	return node.Zero, netip.Addr{}, 0, ErrNoAvailableNodes
 }
 
 func chooseSameIPRotationCandidate(
@@ -441,51 +442,8 @@ func chooseSameIPRotationCandidate(
 	authorities []string,
 	window time.Duration,
 ) (node.Hash, bool) {
-	bestKnownHash := node.Zero
-	bestKnownLatency := time.Duration(math.MaxInt64)
-	fallbackHash := node.Zero
-
-	plat.View().Range(func(h node.Hash) bool {
-		entry, ok := pool.GetEntry(h)
-		if !ok || entry.GetEgressIP() != targetIP {
-			return true
-		}
-		if fallbackHash == node.Zero {
-			fallbackHash = h
-		}
-
-		latency, hasLatency := sameIPCandidateLatency(entry, targetDomain, authorities, window)
-		if hasLatency && latency < bestKnownLatency {
-			bestKnownLatency = latency
-			bestKnownHash = h
-		}
-		return true
-	})
-
-	if bestKnownHash != node.Zero {
-		return bestKnownHash, true
-	}
-	if fallbackHash != node.Zero {
-		return fallbackHash, true
-	}
-	return node.Zero, false
-}
-
-func sameIPCandidateLatency(
-	entry *node.NodeEntry,
-	targetDomain string,
-	authorities []string,
-	window time.Duration,
-) (time.Duration, bool) {
-	now := time.Now()
-	if latency, ok := lookupRecentDomainLatency(entry, targetDomain, now, window); ok {
-		return latency, true
-	}
-
-	if latency, ok := averageRecentAuthorityLatency(entry, authorities, now, window); ok {
-		return latency, true
-	}
-	return 0, false
+	lines := plat.View().EgressGroup(targetIP)
+	return bestEgressNode(pool, targetIP.Unmap(), lines, targetDomain, authorities, time.Now(), window)
 }
 
 // ReadLease implements weak persistence read.

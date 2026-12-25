@@ -25,7 +25,7 @@ It helps shield your services from unstable underlying proxy nodes by aggregatin
 ## 💡 Why Resin?
 
 - **Massive-scale management**: Easily handles 100k+ proxy nodes with native high-concurrency performance.
-- **Smart scheduling and circuit breaking**: Fully automated **passive + active** health checks, outbound IP probing, and latency analysis to remove bad nodes precisely. Uses P2C plus domain-aware latency-weighted scoring for optimal node selection.
+- **Smart scheduling and circuit breaking**: Fully automated **passive + active** health checks, outbound IP probing, and latency analysis to remove bad nodes precisely. New routes sample distinct egress IPs within the platform. P2C compares the primary lines selected for the target domain. Same-IP backups do not increase sampling weight or displace healthy sticky leases.
 - **Smart proxy chaining**: Automatically matches exit nodes with suitable relays, so you don't have to configure each proxy chain individually.
 - **Business-friendly sticky proxying**: Keeps the same business account bound to a stable outbound IP. If a node fails, Resin seamlessly switches to another node with the same IP.
 - **Multiple access modes**: Supports HTTP forward proxy, SOCKS5 forward proxy, and URL-based reverse proxy for different clients and integration styles.

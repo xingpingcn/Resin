@@ -4,6 +4,7 @@ import (
 	"net/netip"
 	"regexp"
 	"sync"
+	"sync/atomic"
 
 	"github.com/Resinat/Resin/internal/node"
 )
@@ -43,7 +44,7 @@ type Platform struct {
 
 	// Routable view & its lock.
 	// viewMu serializes both FullRebuild and NotifyDirty.
-	view   *RoutableView
+	view   atomic.Pointer[RoutableView]
 	viewMu sync.Mutex
 }
 
@@ -55,22 +56,24 @@ func NewPlatform(id, name string, regexFilters []*regexp.Regexp, regionFilters [
 
 // NewPlatformWithTagFilter creates a Platform with compiled line-oriented tag rules.
 func NewPlatformWithTagFilter(id, name string, regexFilters node.TagFilter, regionFilters []string) *Platform {
-	return &Platform{
+	p := &Platform{
 		ID:            id,
 		Name:          name,
 		RegexFilters:  regexFilters,
 		RegionFilters: regionFilters,
-		view:          NewRoutableView(),
 	}
+	p.view.Store(NewRoutableView())
+	return p
 }
 
 // View returns the platform's routable view as a read-only interface.
 // External callers cannot Add/Remove/Clear — only FullRebuild and NotifyDirty can mutate.
-func (p *Platform) View() ReadOnlyView {
-	return p.view
+func (p *Platform) View() EgressIPView {
+	return p.view.Load()
 }
 
-// FullRebuild clears the routable view and re-evaluates all nodes from the pool.
+// FullRebuild publishes a complete replacement so readers (in particular
+// sticky leases) never observe an empty or partly populated rebuild.
 // Acquires viewMu — any concurrent NotifyDirty calls block until rebuild completes.
 func (p *Platform) FullRebuild(
 	poolRange PoolRangeFunc,
@@ -80,13 +83,14 @@ func (p *Platform) FullRebuild(
 	p.viewMu.Lock()
 	defer p.viewMu.Unlock()
 
-	p.view.Clear()
+	next := NewRoutableView()
 	poolRange(func(h node.Hash, entry *node.NodeEntry) bool {
-		if p.evaluateNode(entry, subLookup, geoLookup) {
-			p.view.Add(h)
+		if ip := p.routableIP(entry, subLookup, geoLookup); ip.IsValid() {
+			next.SetEgressIP(h, ip)
 		}
 		return true
 	})
+	p.view.Store(next)
 }
 
 // NotifyDirty re-evaluates a single node and adds/removes it from the view.
@@ -103,58 +107,54 @@ func (p *Platform) NotifyDirty(
 	entry, ok := getEntry(h)
 	if !ok {
 		// Node was deleted from pool.
-		p.view.Remove(h)
+		p.view.Load().Remove(h)
 		return
 	}
 
-	if p.evaluateNode(entry, subLookup, geoLookup) {
-		p.view.Add(h)
-	} else {
-		p.view.Remove(h)
-	}
+	p.view.Load().SetEgressIP(h, p.routableIP(entry, subLookup, geoLookup))
 }
 
-// evaluateNode checks all filter conditions for platform routability.
-func (p *Platform) evaluateNode(
+// routableIP checks all filter conditions for platform routability.
+func (p *Platform) routableIP(
 	entry *node.NodeEntry,
 	subLookup node.SubLookupFunc,
 	geoLookup GeoLookupFunc,
-) bool {
+) netip.Addr {
 	// 0. Disabled nodes are never routable.
 	if entry.IsDisabledBySubscriptions(subLookup) {
-		return false
+		return netip.Addr{}
 	}
 
 	// 1. Healthy for routing (outbound ready + circuit not open).
 	if !entry.IsHealthy() {
-		return false
+		return netip.Addr{}
 	}
 
 	// 2. Tag regex match.
 	if !entry.MatchTagFilter(p.RegexFilters, subLookup) {
-		return false
+		return netip.Addr{}
 	}
 
 	// 3. Egress IP must be known.
 	egressIP := entry.GetEgressIP()
 	if !egressIP.IsValid() {
-		return false
+		return netip.Addr{}
 	}
 
 	// 4. Region filter (when configured).
 	if len(p.RegionFilters) > 0 {
 		region := entry.GetRegion(geoLookup)
 		if !MatchRegionFilter(region, p.RegionFilters) {
-			return false
+			return netip.Addr{}
 		}
 	}
 
 	// 5. Has at least one latency record.
 	if !entry.HasLatency() {
-		return false
+		return netip.Addr{}
 	}
 
-	return true
+	return egressIP
 }
 
 // MatchRegionFilter applies include/exclude region filters.
